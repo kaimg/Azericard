@@ -10,8 +10,8 @@ def test():
     #print(api.start_payment())
     #payment_config.print_terminal() 
     #payment_config.print_m_info()
-    payment_config.print_payment_config()
-    #print(f"Status check: {api.status_check()}")
+    #payment_config.print_payment_config()
+    print(f"Status check: {api.status_check()}")
 
 if __name__ == "__main__":
     # we need to write to html file the response from the API

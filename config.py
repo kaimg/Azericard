@@ -5,7 +5,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 import json
 import base64
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import uuid
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -114,9 +114,9 @@ class PaymentConfig(BaseModel):
     public_key_path: str = auth_config.public_key_path
     amount: str = "11.48"
     currency: str = "AZN"
-    order_id: str = "1234567898"
-    desc: str = "Test payment"
-    merchant_name: str = "WWW.BAKVISTA.COM"
+    order_id: str = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")#"9"
+    desc: str = "Test"
+    merchant_name: str = "BAKVISTA.COM"
     merchant_url: str = "http://162.55.61.229"
     terminal: str = TERMINAL_ID
     email: str = "info@bakvista.az"
@@ -124,12 +124,12 @@ class PaymentConfig(BaseModel):
     country: str = "AZ"
     merch_gmt: str = "+4"
     backref: str = "http://162.55.61.229/api/callback"
-    timestamp: str = datetime.utcnow().strftime("%Y%m%d%H%M%S")
-    nonce: str = str(uuid.uuid4())
-    lang: str = "RU"
+    timestamp: str = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")#.astimezone(timezone(timedelta(hours=4))).strftime("%Y%m%d%H%M%S")
+    nonce: str = str(uuid.uuid4()).replace("-", "")
+    lang: str = "az"
     MAC: str = ""
     P_SIGN: str = ""
-    name: str = "Test User"
+    name: str = "Test Testov"
     m_info: str = encode_m_info(default_m_info())
 
     def model_post_init(self, __context):
@@ -160,8 +160,8 @@ class PaymentConfig(BaseModel):
             hashes.SHA256()
         )
 
-        p_sign_hex = binascii.hexlify(signature).decode("utf-8").upper()
-        self.P_SIGN = p_sign_hex
+        p_sign_hex = binascii.hexlify(signature).decode("utf-8")
+        self.P_SIGN = p_sign_hex.lower()
         return p_sign_hex
 
     def verify(self):

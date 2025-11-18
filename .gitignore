@@ -15,3 +15,6 @@ wheels/
 
 # Templates
 *.html
+
+# PHP
+*.php
