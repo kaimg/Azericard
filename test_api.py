@@ -226,7 +226,8 @@ async def status_check(request: Request):
     trtype = data.get("TRTYPE")
     timestamp = data.get("TIMESTAMP")
     nonce = data.get("NONCE")
-    mac_fields = [terminal, tran_trtype, order, trtype, timestamp, nonce]
+    # For TRTYPE=90, MAC fields are: ORDER, TERMINAL, TRTYPE, TIMESTAMP, NONCE (per docs section 6.3)
+    mac_fields = [order, terminal, trtype, timestamp, nonce]
     mac_string = build_mac_string_callback(mac_fields)
     p_sign = sign_mac_string(mac_string, private_key_path=CONFIG["private_key_path"], password=CONFIG["private_key_pass"])
     request_params = {

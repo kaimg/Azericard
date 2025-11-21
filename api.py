@@ -42,7 +42,7 @@ def start_payment():
     </head>
     <body onload="document.forms[0].submit()">
       <p>Redirecting to secure payment page…</p>
-      <form action="{AUTH_URL}" method="POST" autocomplete="off">
+      <form ACTION="{AUTH_URL}" method="POST" autocomplete="off">
         <input name="TERMINAL" value="{pc.terminal}" type="hidden" />
         <input name="EMAIL" value="{pc.email}" type="hidden" />
         <input name="TRTYPE" value="{pc.trtype}" type="hidden" />
@@ -77,11 +77,27 @@ async def pay(request: Request):
     return HTMLResponse(content=html)
 
 @app.post("/status-check")
-async def status_check(request: Request):
-    form = await request.form()
-    data = dict(form)
-    print("Status check:", data)
-    return JSONResponse(content={"data": data, "message": "Status check"})
+# we need to give the parameters as a form data
+async def status_check(TRAN_TRTYPE: str, ORDER: str, TERMINAL: str, TRTYPE: str, TIMESTAMP: str, NONCE: str, P_SIGN: str):
+    url = AUTH_URL
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    data = {
+        "TRAN_TRTYPE": TRAN_TRTYPE,
+        "ORDER": ORDER,
+        "TERMINAL": TERMINAL,
+        "TRTYPE": TRTYPE,
+        "TIMESTAMP": TIMESTAMP,
+        "NONCE": NONCE,
+        "P_SIGN": P_SIGN,
+    }
+    response = requests.post(url, headers=headers, data=data)
+    print("URL:", response.request.url)
+    print("Method:", response.request.method)
+    print("Headers:", response.request.headers)
+    print("Body:", response.request.body)
+    return response.text
 
 def status_check():
     """

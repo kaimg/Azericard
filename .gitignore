@@ -18,3 +18,7 @@ wheels/
 
 # PHP
 *.php
+
+# Other
+azericard/
+laravel-azericard/
