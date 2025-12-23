@@ -8,12 +8,13 @@ import base64
 from datetime import datetime, timezone, timedelta
 import uuid
 import secrets
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 import base64
 import binascii
-import hashlib
+from cryptography import x509
 
 load_dotenv()
 
@@ -89,6 +90,25 @@ def default_m_info():
 def encode_m_info(m_info: str):
     return base64.b64encode(m_info.encode()).decode("utf-8")
 
+def prepare_m_info(bSH=1920, bSW=1080, bTZ=0, subscriber="5077777777", cc="994"):
+    m_info_str = f"""{{
+    "browserScreenHeight":"{bSH}",
+    "browserScreenWidth":"{bSW}",
+    "browserTZ":"{bTZ}",
+    "mobilePhone" :{{"cc": "{cc}", "subscriber": "{subscriber}"}}
+}}"""
+    # For displaying in HTML: escape " and print pretty json
+    #escaped_json = m_info_str.replace('"', '&quot;')
+    #print(m_info_str) # pretty json
+    # Base64 encode the ORIGINAL (unescaped) JSON
+    base64_encoded = base64.b64encode(m_info_str.encode()).decode()
+
+    return base64_encoded
+    #return {
+    #    "pretty_json_html": m_info_str,
+    #    "M_INFO": f'{base64_encoded}'
+    #}
+    
 class M_INFO(BaseModel):
     browserScreenHeight: int
     browserScreenWidth: int
@@ -111,6 +131,223 @@ class M_INFO(BaseModel):
         "mobilePhone": {{"cc": "994", "subscriber": "5077777777"}}
         }}"""
 
+class PaymentReversal(BaseModel):
+    """
+    TRTYPE=22 reversal (server-to-server).
+
+    MAC rule:
+      if value not empty -> "{byte_len}{value}"
+      else -> "-" (NO length)
+
+    IMPORTANT: MAC field order must match bank doc.
+    This order is the one you currently use in your reversal draft:
+      AMOUNT, CURRENCY, ORDER, RRN, INT_REF, TERMINAL, TRTYPE, TIMESTAMP, NONCE
+    """
+
+    AMOUNT: str = Field(default="")
+    CURRENCY: str = Field(default="")
+    ORDER: str = Field(default="")
+    RRN: str = Field(default="")
+    INT_REF: str = Field(default="")
+    TERMINAL: str = Field(default="")
+
+    TRTYPE: str = Field(default="22")
+    TIMESTAMP: str = Field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S"))
+    NONCE: str = Field(default_factory=lambda: secrets.token_hex(8))
+    P_SIGN: str = Field(default="")
+
+    def _mac_order(self):
+        return ["AMOUNT", "CURRENCY", "ORDER", "RRN", "INT_REF", "TERMINAL", "TRTYPE", "TIMESTAMP", "NONCE"]
+
+    def build_mac_string(self) -> str:
+        mac = ""
+        print("\n[REV22][DBG] ---- Building MAC ----")
+        for key in self._mac_order():
+            value = getattr(self, key, None)
+            if value is not None and value != "":
+                value_str = str(value)
+                value_len = len(value_str.encode("utf-8"))
+                part = f"{value_len}{value_str}"
+                mac += part
+                print(f"[REV22][DBG] {key}: value='{value_str}' byte_len={value_len} -> append '{part}'")
+            else:
+                mac += "-"
+                print(f"[REV22][DBG] {key}: value is EMPTY/MISSING -> append '-'")
+        print(f"[REV22][DBG] FINAL MAC STRING: {mac}")
+        print(f"[REV22][DBG] FINAL MAC HEX: {mac.encode('utf-8').hex()}")
+        return mac
+
+    def _read_private_key(self, private_key_path: str):
+        print("\n[REV22][DBG] ---- Loading PRIVATE KEY ----")
+        print(f"[REV22][DBG] private_key_path: {private_key_path}")
+        with open(private_key_path, "rb") as f:
+            pem_data = f.read()
+        head = pem_data[:80].decode("utf-8", errors="replace")
+        print(f"[REV22][DBG] private key head: {head!r}")
+        print(f"[REV22][DBG] private key size: {len(pem_data)} bytes")
+        return load_pem_private_key(pem_data, password=None)
+
+    def sign(self, private_key_path: str) -> str:
+        mac = self.build_mac_string()
+        mac_bytes = mac.encode("utf-8")
+
+        private_key = self._read_private_key(private_key_path)
+
+        print("\n[REV22][DBG] ---- Signing (PKCS1v15 + SHA256) ----")
+        signature = private_key.sign(
+            mac_bytes,
+            padding.PKCS1v15(),
+            hashes.SHA256()
+        )
+        psign_hex = binascii.hexlify(signature).decode("utf-8").lower()
+        self.P_SIGN = psign_hex
+
+        print(f"[REV22][DBG] signature bytes len: {len(signature)}")
+        print(f"[REV22][DBG] P_SIGN hex len: {len(psign_hex)}")
+        print(f"[REV22][DBG] P_SIGN start: {psign_hex[:32]}")
+        print(f"[REV22][DBG] P_SIGN end  : {psign_hex[-32:]}")
+        return psign_hex
+
+    def to_form(self) -> dict:
+        return {
+            "AMOUNT": self.AMOUNT,
+            "CURRENCY": self.CURRENCY,
+            "ORDER": self.ORDER,
+            "RRN": self.RRN,
+            "INT_REF": self.INT_REF,
+            "TERMINAL": self.TERMINAL,
+            "TRTYPE": self.TRTYPE,
+            "TIMESTAMP": self.TIMESTAMP,
+            "NONCE": self.NONCE,
+            "P_SIGN": self.P_SIGN,
+        }
+
+_CALLBACK_MAC_KEYS = ["AMOUNT", "TERMINAL", "APPROVAL", "RRN", "INT_REF"]
+
+
+class PaymentCallback(BaseModel):
+    TERMINAL: str = Field(default="")
+    TRTYPE: str = Field(default="")
+    ORDER: str = Field(default="")
+    AMOUNT: str = Field(default="")
+    CURRENCY: str = Field(default="")
+    ACTION: str = Field(default="")
+    RC: str = Field(default="")
+    TIMESTAMP: str = Field(default="")
+    NONCE: str = Field(default="")
+    P_SIGN: str = Field(default="")
+    APPROVAL: str = Field(default="")
+    RRN: str = Field(default="")
+    INT_REF: str = Field(default="")
+    EMAIL: str = Field(default="")
+    MASKED_CARD: str = Field(default="")
+    LANG: str = Field(default="en")
+
+    def build_mac_string(self) -> str:
+        mac = ""
+        print("\n[DBG] ---- Building MAC ----")
+        for key in _CALLBACK_MAC_KEYS:
+            value = getattr(self, key, None)
+            if value is not None and value != "":
+                value_str = str(value)
+                value_len = len(value_str.encode("utf-8"))
+                part = f"{value_len}{value_str}"
+                mac += part
+                print(f"[DBG] {key}: value='{value_str}' byte_len={value_len} -> append '{part}'")
+            else:
+                mac += "-"
+                print(f"[DBG] {key}: value is EMPTY/MISSING -> append '-'")
+        print(f"[DBG] FINAL MAC STRING: {mac}")
+        print(f"[DBG] FINAL MAC BYTES (hex): {mac.encode('utf-8').hex()}")
+        return mac
+
+    @staticmethod
+    def _sha256_hex(data: bytes) -> str:
+        h = hashes.Hash(hashes.SHA256())
+        h.update(data)
+        return h.finalize().hex()
+
+    @classmethod
+    def _load_public_key_debug(cls, pem_path: str = auth_config.mpi_public_key_path):
+        print("\n[DBG] ---- Loading public key ----")
+        print(f"[DBG] mpi_public_key_path: {pem_path}")
+
+        with open(pem_path, "rb") as f:
+            pem_data = f.read()
+
+        head = pem_data[:80].decode("utf-8", errors="replace")
+        print(f"[DBG] pem head: {head!r}")
+        print(f"[DBG] pem size: {len(pem_data)} bytes")
+        print(f"[DBG] pem sha256: {cls._sha256_hex(pem_data)}")
+
+        if b"BEGIN CERTIFICATE" in pem_data:
+            print("[DBG] Detected CERTIFICATE PEM")
+            cert = x509.load_pem_x509_certificate(pem_data)
+            pub = cert.public_key()
+        else:
+            print("[DBG] Detected PUBLIC KEY PEM (or other), using load_pem_public_key")
+            pub = serialization.load_pem_public_key(pem_data)
+
+        pub_der = pub.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        print(f"[DBG] public key DER size: {len(pub_der)} bytes")
+        print(f"[DBG] public key DER sha256: {cls._sha256_hex(pub_der)}")
+        print(f"[DBG] public key type: {type(pub)}")
+        return pub
+
+    def verify_with_key_path(self, mpi_public_key_path: str = auth_config.mpi_public_key_path) -> bool:
+        print("\n================= VERIFY START =================")
+        print(f"[DBG] P_SIGN hex length: {len(self.P_SIGN)}")
+        print(f"[DBG] P_SIGN startswith: {self.P_SIGN[:32]}")
+        print(f"[DBG] P_SIGN endswith  : {self.P_SIGN[-32:]}")
+
+        mac = self.build_mac_string()
+        mac_bytes = mac.encode("utf-8")
+
+        try:
+            signature = bytes.fromhex(self.P_SIGN)
+            print(f"[DBG] signature bytes length: {len(signature)}")
+            print(f"[DBG] signature bytes (first 16 hex): {signature[:16].hex()}")
+            print(f"[DBG] signature bytes (last  16 hex): {signature[-16:].hex()}")
+        except ValueError as e:
+            print(f"[DBG] ERROR: P_SIGN is not valid hex: {e}")
+            print("================= VERIFY END (FAIL) =================\n")
+            return False
+
+        try:
+            public_key = self._load_public_key_debug(mpi_public_key_path)
+        except Exception as e:
+            print(f"[DBG] ERROR: failed to load public key: {type(e).__name__}: {e}")
+            print("================= VERIFY END (FAIL) =================\n")
+            return False
+
+        print("\n[DBG] ---- cryptography.verify() ----")
+        print(f"[DBG] mac_bytes len: {len(mac_bytes)}")
+        print(f"[DBG] mac_bytes hex: {mac_bytes.hex()}")
+
+        try:
+            public_key.verify(
+                signature,
+                mac_bytes,
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+            print("[DBG] VERIFY RESULT: VALID ✅")
+            print("================= VERIFY END (OK) =================\n")
+            return True
+        except InvalidSignature:
+            print("[DBG] VERIFY RESULT: INVALID SIGNATURE ❌")
+            print("================= VERIFY END (FAIL) =================\n")
+            return False
+        except Exception as e:
+            print(f"[DBG] VERIFY ERROR: {type(e).__name__}: {e}")
+            print("================= VERIFY END (FAIL) =================\n")
+            return False
+
+
+
 class PaymentConfig(BaseModel):
     private_key_path: str = auth_config.private_key_path
     public_key_path: str = auth_config.public_key_path
@@ -132,9 +369,9 @@ class PaymentConfig(BaseModel):
     MAC: str = ""
     P_SIGN: str = ""
     name: str = "Test Testov"
-    m_info: str = "ewoiYnJvd3NlclNjcmVlbkhlaWdodCI6IjE5MjAiLAoiYnJvd3NlclNjcmVlbldpZHRoIjoiMTA4MCIsCiJicm93c2VyVFoiOiIwIiwKIm1vYmlsZVBob25lIiA6eyAiY2MiOiI5OTQiLCAic3Vic2NyaWJlciI6IjU1Nzc3Nzc3Nzc3IiB9Cn0="#encode_m_info(default_m_info())
+    m_info: str = prepare_m_info()#"#encode_m_info(default_m_info())
 
-    def model_post_init(self, __context):
+    def model_post_init(self, __context):   
         # Build MAC and signature AFTER object is fully created
         self.MAC = self.build_mac_string()
         print(f"M_INFO: {self.m_info}")
@@ -196,7 +433,7 @@ class PaymentConfig(BaseModel):
             print(f"To sign: {to_sign}")
             self.MAC = to_sign
             #self.P_SIGN = hashlib.sha256(to_sign.encode("utf-8")).hexdigest()
-        elif self.trtype == "21":
+        elif self.trtype == "21" or self.trtype == "22" or self.trtype == "24":
             to_sign = f"{amount_bytes}{self.amount}{terminal_bytes}{self.terminal}{approval_bytes}{self.approval}{rrn_bytes}{self.rrn}{int_ref_bytes}{self.int_ref}"
             print(f"To sign: {to_sign}")
             self.MAC = to_sign
@@ -244,3 +481,6 @@ class PaymentConfig(BaseModel):
 
 
 payment_config = PaymentConfig()
+
+if __name__ == "__main__":
+    print(prepare_m_info())

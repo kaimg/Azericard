@@ -23,7 +23,8 @@ def prepare_minfo_exact():
 
 result = prepare_minfo_exact()
 
-print("Pretty JSON with &quot;:")
-print(result["pretty_json_html"])
-print("\nM_INFO:")
-print(result["M_INFO"])
+if __name__ == "__main__":
+    print("Pretty JSON with &quot;:")
+    print(result["pretty_json_html"])
+    print("\nM_INFO:")
+    print(result["M_INFO"])
