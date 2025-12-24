@@ -4,77 +4,15 @@ from fastapi import FastAPI, Request, Form
 from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from datetime import datetime, timezone
 import secrets
+from typing import Optional
 
 
 app = FastAPI()
 
-callback_data = PaymentCallback()
+# Store callback data globally so it can be accessed by refund endpoint
+# In production, this should be stored in a database keyed by ORDER
+stored_callbacks: dict[str, PaymentCallback] = {}
 
-
-@app.post("/reversal-22")
-async def reversal_22(
-    # minimum fields you need (from successful callback)
-    TERMINAL: str = Form(...),
-    ORDER: str = Form(...),
-    AMOUNT: str = Form(...),
-    CURRENCY: str = Form(...),
-    RRN: str = Form(...),
-    INT_REF: str = Form(...),
-
-    # allow override but default to TRTYPE=22
-    TRTYPE: str = Form("22"),
-    TIMESTAMP: str = Form(""),
-    NONCE: str = Form(""),
-):
-    # auto-generate timestamp/nonce if not provided
-    if not TIMESTAMP:
-        TIMESTAMP = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    if not NONCE:
-        NONCE = secrets.token_hex(8)
-
-    rev = PaymentReversal(
-        TERMINAL=callback_data.TERMINAL,
-        ORDER=callback_data.ORDER,
-        AMOUNT=callback_data.AMOUNT,
-        CURRENCY=callback_data.CURRENCY,
-        RRN=callback_data.RRN,
-        INT_REF=callback_data.INT_REF,
-        TRTYPE=callback_data.TRTYPE,
-        TIMESTAMP=callback_data.TIMESTAMP,
-        NONCE=callback_data.NONCE,
-        P_SIGN="",   # will be generated
-    )
-
-    print("\n================= REVERSAL-22 START =================")
-    print(f"[REV22][DBG] input rev model: {rev}")
-
-    # SIGN with MERCHANT private key
-    rev.sign(auth_config.private_key_path)
-
-    # SERVER-TO-SERVER POST
-    headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    data = rev.to_form()
-
-    print("\n[REV22][DBG] ---- POSTING TO GATEWAY ----")
-    print("[REV22][DBG] url:", AUTH_URL)
-    print("[REV22][DBG] headers:", headers)
-    print("[REV22][DBG] data:", data)
-
-    resp = requests.post(AUTH_URL, headers=headers, data=data)
-
-    print("\n[REV22][DBG] ---- GATEWAY RESPONSE ----")
-    print("[REV22][DBG] status_code:", resp.status_code)
-    print("[REV22][DBG] text (first 1200):", repr(resp.text[:1200]))
-    print("================= REVERSAL-22 END ===================\n")
-
-    return JSONResponse(
-        content={
-            "ok": resp.status_code == 200,
-            "http_status": resp.status_code,
-            "gateway_text": resp.text,
-            "request_form": data,   # helpful while debugging
-        }
-    )
 
 @app.post("/callback")
 async def payment_callback(
@@ -115,7 +53,11 @@ async def payment_callback(
         MASKED_CARD=MASKED_CARD.strip()
     )
     print(f"Callback data: {callback_data}")
-    #callback_data.verify()
+    
+    # Store callback data by ORDER for later use (e.g., refund)
+    stored_callbacks[ORDER] = callback_data
+    print(f"Stored callback for ORDER: {ORDER}")
+    
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -138,60 +80,294 @@ async def payment_callback(
 
 @app.post("/refund")
 async def refund(
-    TERMINAL: str = Form(...),
-    TRTYPE: str = Form(...),
     ORDER: str = Form(...),
-    AMOUNT: str = Form(...),
-    CURRENCY: str = Form(...),
-    ACTION: str = Form(...),
-    RC: str = Form(...),
-    TIMESTAMP: str = Form(...),
-    NONCE: str = Form(...),
-    P_SIGN: str = Form(...),
-    APPROVAL: str = Form(""),
-    RRN: str = Form(""),
-    INT_REF: str = Form(""),
-    EMAIL: str = Form(""),
-    MASKED_CARD: str = Form(""),
-    LANG: str = Form("en"),
+    AMOUNT: Optional[str] = Form(None),  # Optional: if not provided, use full amount from callback
+    TRTYPE: str = Form("21"),  # 21 = refund, 22 = reversal, 24 = reversal advice
 ):
-    print(f"Callback data: {callback_data}")
-    html = f"""
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-      <meta charset="UTF-8" />
-      <title>Redirecting to Azericard…</title>
-    </head>
-    <body onload="document.forms[0].submit()">
-      <p>Redirecting to secure payment page…</p>
-      <form ACTION="{AUTH_URL}" method="POST" autocomplete="off">
-        <input name="AMOUNT" value="{AMOUNT}" type="hidden" />
-        <input name="CURRENCY" value="{CURRENCY}" type="hidden" />
-        <input name="ORDER" value="{ORDER}" type="hidden" />
-        <input name="RRN" value="{RRN}" type="hidden" />
-        <input name="INT_REF" value="{INT_REF}" type="hidden" />
-        <input name="TERMINAL" value="{TERMINAL}" type="hidden" />
-        <input name="TRTYPE" value="{TRTYPE}" type="hidden" />
-        <input name="TIMESTAMP" value="{TIMESTAMP}" type="hidden" />
-        <input name="NONCE" value="{NONCE}" type="hidden" />
-        <input name="P_SIGN" value="{P_SIGN}" type="hidden" />
-        <noscript>
-          <button type="submit">Continue to payment</button>
-        </noscript>
-      </form>
-    </body>
-    </html>
     """
-    #callback_data.verify()
-    #if callback_data.verify():
-    #    return HTMLResponse(content=html)
-    #else:
-    #    return HTMLResponse(content=html)
+    Process a refund/reversal for a previous payment.
     
-    return HTMLResponse(content=html)
+    This endpoint:
+    1. Retrieves the original payment callback data by ORDER
+    2. Creates a PaymentReversal with proper signing
+    3. Makes a server-to-server POST request to Azericard
+    4. Returns the response
     
-    return PlainTextResponse("OK")
+    TRTYPE values:
+    - 21: Refund (credit back to card)
+    - 22: Reversal (cancel transaction)
+    - 24: Reversal advice
+    """
+    print(f"\n[REFUND] ========== Starting Refund Process ==========")
+    print(f"[REFUND] ORDER: {ORDER}, AMOUNT: {AMOUNT}, TRTYPE: {TRTYPE}")
+    
+    # Get stored callback data for this ORDER
+    if ORDER not in stored_callbacks:
+        print(f"[REFUND] ERROR: No callback data found for ORDER: {ORDER}")
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": f"No payment callback found for ORDER: {ORDER}",
+                "available_orders": list(stored_callbacks.keys())
+            }
+        )
+    
+    callback_data = stored_callbacks[ORDER]
+    print(f"[REFUND] Found callback data: {callback_data}")
+    
+    # Use amount from callback if not provided
+    refund_amount = AMOUNT if AMOUNT else callback_data.AMOUNT
+    
+    # Create PaymentReversal instance with data from callback
+    reversal = PaymentReversal(
+        AMOUNT=refund_amount,
+        CURRENCY=callback_data.CURRENCY,
+        ORDER=callback_data.ORDER,
+        RRN=callback_data.RRN,
+        INT_REF=callback_data.INT_REF,
+        TERMINAL=callback_data.TERMINAL,
+        TRTYPE=TRTYPE,  # 21 for refund
+    )
+    
+    print(f"[REFUND] PaymentReversal created:")
+    print(f"[REFUND]   AMOUNT: {reversal.AMOUNT}")
+    print(f"[REFUND]   CURRENCY: {reversal.CURRENCY}")
+    print(f"[REFUND]   ORDER: {reversal.ORDER}")
+    print(f"[REFUND]   RRN: {reversal.RRN}")
+    print(f"[REFUND]   INT_REF: {reversal.INT_REF}")
+    print(f"[REFUND]   TERMINAL: {reversal.TERMINAL}")
+    print(f"[REFUND]   TRTYPE: {reversal.TRTYPE}")
+    print(f"[REFUND]   TIMESTAMP: {reversal.TIMESTAMP}")
+    print(f"[REFUND]   NONCE: {reversal.NONCE}")
+    
+    # Sign the reversal request
+    reversal.sign(auth_config.private_key_path)
+    print(f"[REFUND] P_SIGN generated: {reversal.P_SIGN[:32]}...{reversal.P_SIGN[-32:]}")
+    
+    # Prepare form data for server-to-server request
+    form_data = reversal.to_form()
+    print(f"[REFUND] Form data to send: {form_data}")
+    
+    # Make server-to-server POST request to Azericard
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    
+    print(f"[REFUND] Sending POST to: {AUTH_URL}")
+    response = requests.post(AUTH_URL, headers=headers, data=form_data)
+    
+    print(f"[REFUND] Response status: {response.status_code}")
+    print(f"[REFUND] Response headers: {dict(response.headers)}")
+    print(f"[REFUND] Response body: {response.text}")
+    print(f"[REFUND] ========== Refund Process Complete ==========\n")
+    
+    return JSONResponse(content={
+        "success": True,
+        "request": form_data,
+        "response_status": response.status_code,
+        "response_body": response.text,
+    })
+
+
+@app.get("/refund/{order_id}")
+async def refund_by_order_get(
+    order_id: str,
+    amount: Optional[str] = None,
+    trtype: str = "21",
+):
+    """
+    GET endpoint for refund - useful for testing.
+    Redirects to POST /refund internally.
+    """
+    if order_id not in stored_callbacks:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": f"No payment callback found for ORDER: {order_id}",
+                "available_orders": list(stored_callbacks.keys())
+            }
+        )
+    
+    callback_data = stored_callbacks[order_id]
+    refund_amount = amount if amount else callback_data.AMOUNT
+    
+    # Create PaymentReversal instance
+    reversal = PaymentReversal(
+        AMOUNT=refund_amount,
+        CURRENCY="AZN",#callback_data.CURRENCY,
+        ORDER=callback_data.ORDER,
+        RRN=callback_data.RRN,
+        INT_REF=callback_data.INT_REF,
+        TERMINAL=callback_data.TERMINAL,
+        TRTYPE=trtype,
+    )
+    
+    # Sign the reversal
+    reversal.sign(auth_config.private_key_path)
+    
+    # Make request
+    form_data = reversal.to_form()
+    response = requests.post(AUTH_URL, headers={"Content-Type": "application/x-www-form-urlencoded"}, data=form_data)
+    
+    return JSONResponse(content={
+        "success": True,
+        "request": form_data,
+        "response_status": response.status_code,
+        "response_body": response.text,
+    })
+
+
+@app.get("/stored-callbacks")
+async def get_stored_callbacks():
+    """
+    Debug endpoint to view all stored callback data.
+    """
+    return JSONResponse(content={
+        "count": len(stored_callbacks),
+        "orders": list(stored_callbacks.keys()),
+        "callbacks": {k: v.model_dump() for k, v in stored_callbacks.items()}
+    })
+
+
+@app.post("/reversal")
+async def reversal(
+    ORDER: str = Form(...),
+    AMOUNT: Optional[str] = Form(None),  # Optional: if not provided, use full amount from callback
+):
+    """
+    Process a reversal (TRTYPE=22) for a previous payment.
+    
+    Reversal is used to cancel/void a transaction before settlement.
+    This is different from refund (TRTYPE=21) which credits money back after settlement.
+    
+    This endpoint:
+    1. Retrieves the original payment callback data by ORDER
+    2. Creates a PaymentReversal with TRTYPE=22 and proper signing
+    3. Makes a server-to-server POST request to Azericard
+    4. Returns the response
+    """
+    print(f"\n[REVERSAL] ========== Starting Reversal Process (TRTYPE=22) ==========")
+    print(f"[REVERSAL] ORDER: {ORDER}, AMOUNT: {AMOUNT}")
+    
+    # Get stored callback data for this ORDER
+    if ORDER not in stored_callbacks:
+        print(f"[REVERSAL] ERROR: No callback data found for ORDER: {ORDER}")
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": f"No payment callback found for ORDER: {ORDER}",
+                "available_orders": list(stored_callbacks.keys())
+            }
+        )
+    
+    callback_data = stored_callbacks[ORDER]
+    print(f"[REVERSAL] Found callback data: {callback_data}")
+    
+    # Use amount from callback if not provided
+    reversal_amount = AMOUNT if AMOUNT else callback_data.AMOUNT
+    
+    # Create PaymentReversal instance with TRTYPE=22 (reversal)
+    reversal = PaymentReversal(
+        AMOUNT=reversal_amount,
+        CURRENCY="AZN",#callback_data.CURRENCY,
+        ORDER=callback_data.ORDER,
+        RRN=callback_data.RRN,
+        INT_REF=callback_data.INT_REF,
+        TERMINAL=callback_data.TERMINAL,
+        TRTYPE="22",  # 22 for reversal
+    )
+    
+    print(f"[REVERSAL] PaymentReversal created:")
+    print(f"[REVERSAL]   AMOUNT: {reversal.AMOUNT}")
+    print(f"[REVERSAL]   CURRENCY: {reversal.CURRENCY}")
+    print(f"[REVERSAL]   ORDER: {reversal.ORDER}")
+    print(f"[REVERSAL]   RRN: {reversal.RRN}")
+    print(f"[REVERSAL]   INT_REF: {reversal.INT_REF}")
+    print(f"[REVERSAL]   TERMINAL: {reversal.TERMINAL}")
+    print(f"[REVERSAL]   TRTYPE: {reversal.TRTYPE}")
+    print(f"[REVERSAL]   TIMESTAMP: {reversal.TIMESTAMP}")
+    print(f"[REVERSAL]   NONCE: {reversal.NONCE}")
+    
+    # Sign the reversal request
+    reversal.sign(auth_config.private_key_path)
+    print(f"[REVERSAL] P_SIGN generated: {reversal.P_SIGN[:32]}...{reversal.P_SIGN[-32:]}")
+    
+    # Prepare form data for server-to-server request
+    form_data = reversal.to_form()
+    print(f"[REVERSAL] Form data to send: {form_data}")
+    
+    # Make server-to-server POST request to Azericard
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    
+    print(f"[REVERSAL] Sending POST to: {AUTH_URL}")
+    response = requests.post(AUTH_URL, headers=headers, data=form_data)
+    
+    print(f"[REVERSAL] Response status: {response.status_code}")
+    print(f"[REVERSAL] Response headers: {dict(response.headers)}")
+    print(f"[REVERSAL] Form data: {form_data}")
+    print(f"[REVERSAL] Response body: {response.text}")
+    print(f"[REVERSAL] ========== Reversal Process Complete ==========\n")
+    
+    return JSONResponse(content={
+        "success": True,
+        "request": form_data,
+        "response_status": response.status_code,
+        "response_body": response.text,
+    })
+
+
+@app.get("/reversal/{order_id}")
+async def reversal_by_order_get(
+    order_id: str,
+    amount: Optional[str] = None,
+):
+    """
+    GET endpoint for reversal (TRTYPE=22) - useful for testing.
+    """
+    if order_id not in stored_callbacks:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "error": f"No payment callback found for ORDER: {order_id}",
+                "available_orders": list(stored_callbacks.keys())
+            }
+        )
+    
+    callback_data = stored_callbacks[order_id]
+    reversal_amount = amount if amount else callback_data.AMOUNT
+    
+    # Create PaymentReversal instance with TRTYPE=22
+    reversal = PaymentReversal(
+        AMOUNT=reversal_amount,
+        CURRENCY=callback_data.CURRENCY,
+        ORDER=callback_data.ORDER,
+        RRN=callback_data.RRN,
+        INT_REF=callback_data.INT_REF,
+        TERMINAL=callback_data.TERMINAL,
+        TRTYPE="22",  # 22 for reversal
+    )
+    
+    # Sign the reversal
+    reversal.sign(auth_config.private_key_path)
+    
+    # Make request
+    form_data = reversal.to_form()
+    response = requests.post(AUTH_URL, headers={"Content-Type": "application/x-www-form-urlencoded"}, data=form_data)
+    
+    return JSONResponse(content={
+        "success": True,
+        "request": form_data,
+        "response_status": response.status_code,
+        "response_body": response.text,
+    })
+
+
 @app.post("/get-psign")
 def get_psign():
     pc = PaymentConfig()
@@ -255,13 +431,13 @@ async def pay(request: Request):
 
 @app.post("/verify-payment")
 async def verify_payment(callback: PaymentCallback):
-    print("Verify payment:", callback_data)
-    return JSONResponse(content={"data": callback_data, "message": "Verify payment"})
+    print("Verify payment:", callback)
+    return JSONResponse(content={"data": callback.model_dump(), "message": "Verify payment"})
 
 @app.post("/return-payment")
 async def return_payment(callback: PaymentCallback):
-    print("Return payment:", callback_data)
-    return JSONResponse(content={"data": callback_data, "message": "Return payment"})
+    print("Return payment:", callback)
+    return JSONResponse(content={"data": callback.model_dump(), "message": "Return payment"})
 
 @app.post("/status-check")
 # we need to give the parameters as a form data

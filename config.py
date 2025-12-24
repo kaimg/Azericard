@@ -145,7 +145,7 @@ class PaymentReversal(BaseModel):
     """
 
     AMOUNT: str = Field(default="")
-    CURRENCY: str = Field(default="")
+    CURRENCY: str = Field(default="AZN")
     ORDER: str = Field(default="")
     RRN: str = Field(default="")
     INT_REF: str = Field(default="")
@@ -157,7 +157,8 @@ class PaymentReversal(BaseModel):
     P_SIGN: str = Field(default="")
 
     def _mac_order(self):
-        return ["AMOUNT", "CURRENCY", "ORDER", "RRN", "INT_REF", "TERMINAL", "TRTYPE", "TIMESTAMP", "NONCE"]
+        return ["AMOUNT", "CURRENCY", "TERMINAL", "TRTYPE", "ORDER", "RRN", "INT_REF"]
+        #return ["AMOUNT", "CURRENCY", "ORDER", "RRN", "INT_REF", "TERMINAL", "TRTYPE", "TIMESTAMP", "NONCE"]
 
     def build_mac_string(self) -> str:
         mac = ""
@@ -165,6 +166,8 @@ class PaymentReversal(BaseModel):
         for key in self._mac_order():
             value = getattr(self, key, None)
             if value is not None and value != "":
+                if key == "CURRENCY":
+                    value_str = "AZN"
                 value_str = str(value)
                 value_len = len(value_str.encode("utf-8"))
                 part = f"{value_len}{value_str}"
