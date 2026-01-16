@@ -5,12 +5,18 @@ from fastapi.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from datetime import datetime, timezone
 import secrets
 from typing import Optional
+from db import (
+    save_callback_from_pydantic, 
+    save_reversal_from_pydantic, 
+    save_payment_from_pydantic,
+    get_callback_as_dict
+)
 
 
 app = FastAPI()
 
 # Store callback data globally so it can be accessed by refund endpoint
-# In production, this should be stored in a database keyed by ORDER
+# Also saves to database for persistence
 stored_callbacks: dict[str, PaymentCallback] = {}
 
 
@@ -58,6 +64,12 @@ async def payment_callback(
     stored_callbacks[ORDER] = callback_data
     print(f"Stored callback for ORDER: {ORDER}")
     
+    # Verify signature first, then save to DB
+    ok = callback_data.verify_with_key_path()
+    
+    # Save to database
+    save_callback_from_pydantic(callback_data, signature_valid=ok)
+    
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -71,8 +83,7 @@ async def payment_callback(
     </body>
     </html>
     """
-    ok = callback_data.verify_with_key_path()
-    print(f"OK: {ok}")
+    print(f"Signature valid: {ok}")
     if ok:
         return HTMLResponse(content=html)
     else:
@@ -161,6 +172,9 @@ async def refund(
     print(f"[REFUND] Response headers: {dict(response.headers)}")
     print(f"[REFUND] Response body: {response.text}")
     print(f"[REFUND] ========== Refund Process Complete ==========\n")
+    
+    # Save reversal to database
+    save_reversal_from_pydantic(reversal, response_status=response.status_code, response_body=response.text)
     
     return JSONResponse(content={
         "success": True,
@@ -313,6 +327,9 @@ async def reversal(
     print(f"[REVERSAL] Response body: {response.text}")
     print(f"[REVERSAL] ========== Reversal Process Complete ==========\n")
     
+    # Save reversal to database
+    save_reversal_from_pydantic(reversal, response_status=response.status_code, response_body=response.text)
+    
     return JSONResponse(content={
         "success": True,
         "request": form_data,
@@ -386,6 +403,10 @@ def start_payment():
     print(f"Start payment M_INFO: {pc.m_info}")
     pc.print_m_info()
     pc.print_payment_config()
+    
+    # Save payment to database
+    save_payment_from_pydantic(pc)
+    
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
